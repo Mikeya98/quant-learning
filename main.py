@@ -51,6 +51,9 @@ from src.strategy.factor_selection import (
     DEFAULT_FACTORS, composite_score, ic_weighted_score, select_top,
     signals_from_selection, selection_turnover,
 )
+from src.analysis.portfolio_opt import (
+    METHODS, rolling_optimized_weights, weight_summary,
+)
 
 
 def cmd_fetch(args):
@@ -1275,6 +1278,135 @@ def cmd_factor_portfolio(args):
     return result
 
 
+def cmd_factor_optimize(args):
+    """组合权重优化 → 组合回测 (Phase 27)"""
+    symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
+    if len(symbols) < 2:
+        print("组合优化至少需要 2 只股票")
+        return
+
+    start = pd.to_datetime(args.start)
+    end = pd.to_datetime(args.end)
+
+    data = {}
+    for symbol in symbols:
+        try:
+            df = load_csv(symbol, processed=True)
+        except FileNotFoundError:
+            print(f"缺少数据: {symbol}，先运行 fetch-all")
+            return
+        df = df[(df["date"] >= start) & (df["date"] <= end)].reset_index(drop=True)
+        if len(df) < 60:
+            print(f"[WARN] {symbol} 在区间内只有 {len(df)} 条数据，跳过")
+            continue
+        data[symbol] = df
+
+    if len(data) < 2:
+        print("可用标的不够，无法组合回测")
+        return
+
+    close = pd.DataFrame({
+        s: df.set_index(pd.to_datetime(df["date"]))["close"]
+        for s, df in data.items()
+    }).sort_index()
+    returns = close.pct_change()
+
+    # 信号按每只股票自己的日期序列构造，引擎的 _align 会逐标的对齐；
+    # 统一用 close.index 会因为停牌/上市时间不同而长度不匹配。
+    signals = {
+        s: pd.Series(1.0, index=pd.to_datetime(df["date"]))
+        for s, df in data.items()
+    }
+
+    st_symbols = set()
+    if args.st_file:
+        from src.data import st_symbols_from_file
+        st_symbols = st_symbols_from_file(args.st_file)
+        print(f"ST 名单: {len(st_symbols)} 只 ({args.st_file})")
+
+    methods = list(METHODS) if args.compare else [args.method]
+    results = {}
+
+    print(f"\n组合优化: {close.shape[1]} 只标的, "
+          f"{close.index[0].date()} ~ {close.index[-1].date()}")
+    print(f"协方差: {args.cov_method}  回看 {args.lookback} 日  "
+          f"每 {args.rebalance} 日调仓  单票上限 {args.max_weight:.0%}  "
+          f"换手惩罚 {args.turnover_penalty:.0%}")
+
+    for method in methods:
+        weights = rolling_optimized_weights(
+            returns,
+            rebalance_days=args.rebalance,
+            lookback=args.lookback,
+            method=method,
+            max_weight=args.max_weight,
+            turnover_penalty=args.turnover_penalty,
+            cov_method=args.cov_method,
+        )
+        stats = weight_summary(weights)
+
+        engine = MultiAssetBacktester(
+            initial_capital=args.capital,
+            rebalance_days=args.rebalance,
+            limit_check=not args.no_limit,
+            max_participation=args.max_participation,
+            align=args.align,
+            exec_mode=args.exec_mode,
+            st_symbols=st_symbols,
+            slippage_model=args.slip_model,
+            impact_coeff=args.impact_coeff,
+            max_impact=args.max_impact,
+        )
+        result = engine.run(
+            data, signals,
+            alloc="custom",
+            custom_weights=weights,
+            strategy_name=f"opt({method})",
+        )
+        results[method] = (result, weights, stats)
+
+        sm = result.summary
+        print(f"[{method:<10}] 年化 {sm['annual_return_pct']:+7.2f}%  "
+              f"总收益 {sm['total_return_pct']:+8.2f}%  "
+              f"MDD {sm['max_drawdown_pct']:6.2f}%  "
+              f"Sharpe {sm['sharpe_ratio']:+.2f}  "
+              f"有效持仓 {stats['effective_n']:.1f}  "
+              f"换手 {stats['avg_turnover']:.1%}  "
+              f"交易 {sm.get('n_trades', 0)} 次")
+
+    # ---- 汇总表 ----
+    if len(methods) > 1:
+        print("\n方法         年化     总收益     MDD    Sharpe  有效持仓  平均换手")
+        print("-" * 72)
+        for method in methods:
+            sm = results[method][0].summary
+            stats = results[method][2]
+            print(f"{method:<12} {sm['annual_return_pct']:+7.2f}% "
+                  f"{sm['total_return_pct']:+8.2f}% "
+                  f"{sm['max_drawdown_pct']:6.2f}% "
+                  f"{sm['sharpe_ratio']:+7.2f} "
+                  f"{stats['effective_n']:8.1f} "
+                  f"{stats['avg_turnover']:8.1%}")
+
+    # ---- 期末持仓 ----
+    last_method = methods[-1]
+    weights = results[last_method][1]
+    last = weights.iloc[-1]
+    held = last[last > 1e-9].sort_values(ascending=False)
+    if len(held) and args.top_weights > 0:
+        shown = held.head(args.top_weights)
+        print(f"\n[{last_method}] 期末前 {len(shown)} 大权重:")
+        for name, w in shown.items():
+            print(f"    {name}  {w:6.2%}")
+
+    if args.costs:
+        from src.analysis.costs import cost_breakdown, format_cost_report
+        last_result = results[last_method][0]
+        print("\n" + format_cost_report(cost_breakdown(last_result.trades_df)))
+
+    return results
+
+
 def _load_universe(symbols, start, end):
     """把多只股票的 CSV 拼成宽表 (index=日期, columns=代码)"""
     fields = {"close": {}, "volume": {}, "turnover": {}, "amount": {}}
@@ -1779,6 +1911,52 @@ def build_parser():
     p_fb.add_argument("--start", default="20190101", help="起始日期 YYYYMMDD")
     p_fb.add_argument("--end", default="20241231", help="结束日期 YYYYMMDD")
 
+    # factor-optimize 命令 (Phase 27): 协方差收缩 + 组合权重优化
+    p_fo = subparsers.add_parser(
+        "factor-optimize",
+        help="组合权重优化：等权/逆波动/最小方差/风险平价/最大分散化",
+    )
+    p_fo.add_argument("--symbols", required=True,
+                      help="股票代码列表，逗号分隔")
+    p_fo.add_argument("--method", choices=list(METHODS), default="minvar",
+                      help="权重方法（默认 minvar）")
+    p_fo.add_argument("--compare", action="store_true",
+                      help="把五种方法都跑一遍并列表对比")
+    p_fo.add_argument("--lookback", type=int, default=60,
+                      help="估计协方差用的交易日数（默认 60）")
+    p_fo.add_argument("--rebalance", type=int, default=5,
+                      help="调仓周期，交易日（默认 5）")
+    p_fo.add_argument("--max-weight", type=float, default=0.2,
+                      help="单票权重上限（默认 0.2）")
+    p_fo.add_argument("--turnover-penalty", type=float, default=0.0,
+                      help="向上一期权重收缩的比例 [0,1)，默认 0")
+    p_fo.add_argument("--cov-method", choices=["sample", "shrink"],
+                      default="shrink", help="协方差估计（默认 shrink）")
+    p_fo.add_argument("--top-weights", type=int, default=5,
+                      help="期末打印前几只权重（默认 5）")
+    p_fo.add_argument("--capital", type=float, default=100000,
+                      help="初始资金（默认 100000）")
+    p_fo.add_argument("--no-limit", action="store_true",
+                      help="关闭涨跌停拦截")
+    p_fo.add_argument("--max-participation", type=float, default=0.10,
+                      help="单日成交额占比上限（默认 0.10）")
+    p_fo.add_argument("--slip-model", choices=["fixed", "sqrt"],
+                      default="fixed", help="滑点模型")
+    p_fo.add_argument("--impact-coeff", type=float, default=0.01,
+                      help="平方根冲击系数")
+    p_fo.add_argument("--max-impact", type=float, default=0.05,
+                      help="冲击率上限")
+    p_fo.add_argument("--exec", dest="exec_mode",
+                      choices=["close", "next_open"], default="next_open",
+                      help="成交价（默认次日开盘）")
+    p_fo.add_argument("--st-file", help="ST 股票代码文件")
+    p_fo.add_argument("--align", choices=["union", "intersection"],
+                      default="union", help="多标的数据对齐方式")
+    p_fo.add_argument("--start", default="20190101", help="起始日期 YYYYMMDD")
+    p_fo.add_argument("--end", default="20241231", help="结束日期 YYYYMMDD")
+    p_fo.add_argument("--costs", action="store_true",
+                      help="打印交易成本拆分")
+
     # universe 命令
     p_univ = subparsers.add_parser("universe", help="选股票池（按流通市值前 N）")
     p_univ.add_argument("--top", type=int, default=50,
@@ -1830,6 +2008,8 @@ def main():
         cmd_factor_band(args)
     elif args.command == "factor-portfolio":
         cmd_factor_portfolio(args)
+    elif args.command == "factor-optimize":
+        cmd_factor_optimize(args)
     elif args.command == "universe":
         cmd_universe(args)
     else:

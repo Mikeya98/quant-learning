@@ -23,7 +23,7 @@
 """
 
 from dataclasses import dataclass, field
-from typing import Dict
+from typing import Dict, Optional
 
 import numpy as np
 import pandas as pd
@@ -280,6 +280,26 @@ class MultiAssetBacktester:
         if not active:
             return {}
 
+        # Phase 27: 外部优化器给出的权重表。权重只对当天可交易的
+        # 标的生效；总和超过 1 时归一化，剩余部分留作现金。
+        if alloc == "custom":
+            cw = getattr(self, "_custom_weights", None)
+            if cw is None:
+                return {}
+            date = prices.index[sig_idx]
+            if date not in cw.index:
+                return {}
+            row = cw.loc[date]
+            w = {}
+            for s in active:
+                val = row.get(s, 0.0)
+                if pd.notna(val) and float(val) > 1e-12:
+                    w[s] = float(val)
+            total = sum(w.values())
+            if total > 1.0:
+                w = {s: v / total for s, v in w.items()}
+            return w
+
         w = 1.0 / len(active)
         return {s: w for s in active}
 
@@ -295,7 +315,13 @@ class MultiAssetBacktester:
         top_n: int = 0,
         momentum_window: int = 20,
         strategy_name: str = "",
+        custom_weights: Optional[pd.DataFrame] = None,
     ) -> PortfolioResult:
+        """
+        alloc="custom" 时用 custom_weights：index=日期, columns=代码。
+        当前行由调仓日所在的信号行决定（next_open 模式是 i-1）。
+        """
+        self._custom_weights = custom_weights
         dates, prices, opens, sig_panel, tradable, amount = self._align(data, signals)
         symbols = list(prices.columns)
 
