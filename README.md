@@ -30,6 +30,7 @@
 - **IC 显著性推断**：`factor-inference` 用 block bootstrap（circular / stationary，块长取评估期限）和 Newey-West 对照。两者在这组数据上算出的 t 值几乎相同（`vol_20` 20 日都是 -1.51），bootstrap 另外给出 95% 置信区间：`momentum_20` 只有 1 日和 3 日的区间完全在 0 以下，5 日以上跨 0。区间同时给百分位和 BCa 两种，BCa 用 z0 修中位数偏差、刀切加速度修偏度；覆盖率模拟显示它补不了块长不足造成的方差低估
 - **块长自动选择**：`factor-blocklength` 用 Politis-White (2004) 从 IC 序列自身的自相关估最优块长——隐含假设检验找 m_hat、平顶核估 G、代入 `(2G²/(cσ⁴)·n)^(1/3)`，分别给平稳/环形 bootstrap 的块长。`factor-inference --block-method pw-sb/pw-cb` 直接改用这个块长。实测 25 只 2019-2024：1 日 horizon 的 ρ1 只有 -0.05，块长选 1；20 日 horizon 的 ρ1 到 0.72~0.93，块长顶到上限 113。块长从 horizon 换成 PW 后，多日 horizon 的 SE 大 1%~19%，显著性的结论不变（仍全部跨 0）；覆盖率模拟显示块长 1 在 ρ=0.7 时 95% 区间只覆盖 56%，PW 把覆盖率拉回 92%
 - **因子衰减与持有期**：`factor-decay` 对一串持有期同时算 IC、多空收益、按该期限调仓的换手率和扣成本之后的净年化。换手率按"因子最高/最低 20% 的集合，相邻调仓日的重叠比例"算单边换手；成本按 `2 × 换手 × 单边 bps × 252/h` 年化。实测 25 只 2019-2024：换手率随持有期上升（`momentum_20` 从 19% 到 82%），但年化成本从 14.7% 降到 3.1%，因为调仓次数少了；三个因子扣成本后的多空净年化全部为负
+- **因子择时**：`factor-timing` 用滚动 IC 判断"这一期要不要持仓"。IC 用 `h` 日前向收益计算，要到 `t+h` 才真正可得，所以信号统一 `shift(h+1)` 后再滚动，避免把未来统计量搬回过去。四种打分：`sign`（滚动 IC 均值 > 阈值）、`icir`（均值/标准差）、`trend`（短期均值 − 长期均值）、`raw`（最近一个已实现 IC）；分数不过阈值就空仓，敞口乘到选股权重上。`timing_stats` 另外报告持仓占比、切换次数、持仓/空仓日的平均 IC 和方向命中率。实测 25 只 2019-2024、5 日调仓：复合因子 always -7.57%、`trend` +11.16%（回撤 -46.70% → -27.26%）；`reversal_5` always +54.29%、`trend` +67.24%（回撤 -32.01% → -18.88%）；`momentum_20` 相反，always +100.44%、择时后只剩 +57.04%——同一个方法在不同因子上方向完全不同，择时本身也需要样本外验证
 - **调仓缓冲带**：`factor-band` 给持仓加 no-trade band——现有持仓只要还在排名前 `N × band` 名以内就不卖，空出的名额再从排名最前面补。`band=1.0` 等价于没有缓冲。逐期维护多空两边的持仓集合，按持仓股票的前向收益模拟组合，输出换手、毛年化、成本、净年化。实测 25 只 2019-2024、5 日调仓：`reversal_5` 的净年化在 band=1.5 时最高（+8.98%，无缓冲只有 +0.06%），band 拉到 2.0 又掉回 -0.56%；`vol_20` 则是 band 越大越差——缓冲带不是越大越好，它换掉的是"换手成本"和"留着变差的股票"之间的权衡
 
 ## 目录
@@ -513,6 +514,44 @@ python main.py factor-optimize --symbols "..." --compare \
     --max-weight 0.15 --lookback 60 --rebalance 5 --cov-method shrink
 ```
 
+## 因子择时（Phase 28）
+
+因子不是永远有效，所以自然的问题是：能不能用 IC 的历史表现决定下一期是否持仓？
+
+`factor-timing` 的流程：
+
+1. 用合成分数和 `h` 日前向收益算逐日 RankIC；
+2. IC 要到 `t+h` 才可得，滚动之前先 `shift(h+1)`；
+3. 按 `sign / icir / trend / raw` 打分，分数 > 阈值时敞口为 1，否则 0；
+4. 敞口乘到等权选股权重上，用同一套回测引擎跑（次日开盘、涨跌停、流动性约束）。
+
+```bash
+# 四种方法对照
+python main.py factor-timing --symbols "..." --compare \
+    --top 5 --rebalance 5 --horizon 5
+
+# 单因子
+python main.py factor-timing --symbols "..." --factors reversal_5 \
+    --method trend --fast 20 --slow 60
+```
+
+实测 25 只 2019-2024、5 日调仓（基准 +46.28%）：
+
+| 因子 | 方法 | 持仓占比 | 总收益 | 最大回撤 |
+|------|------|---------|--------|----------|
+| 复合 | always | 100% | -7.57% | -46.70% |
+| 复合 | trend | 51% | +11.16% | -27.26% |
+| reversal_5 | always | 100% | +54.29% | -32.01% |
+| reversal_5 | trend | 49% | +67.24% | -18.88% |
+| momentum_20 | always | 100% | +100.44% | -49.70% |
+| momentum_20 | trend | 50% | +57.04% | -42.52% |
+
+几个观察：
+
+- 阈值取 0 时 `sign` 和 `icir` 完全等价——`mean/std` 的符号就是 `mean` 的符号；要让 ICIR 有独立作用，得把阈值抬到正数，或者用它做连续敞口。
+- 择时能降低回撤，但不保证提高收益。复合因子和 `reversal_5` 上 `trend` 同时改善了收益和回撤；`momentum_20` 上它砍掉了接近一半的收益。
+- 方向命中率都在 50% 附近。因子择时赚的不是"猜对方向"的钱，而是"少在明显不利的区间满仓"的钱。
+
 ## 测试
 
 ```bash
@@ -530,6 +569,7 @@ python tests/test_block_length.py       # 自相关、m_hat、PW 块长、覆盖
 python tests/test_factor_decay.py       # IC 衰减、半衰期、换手率、持有期净收益, 19 项
 python tests/test_trade_band.py         # 持仓状态机、缓冲带换手、组合收益, 16 项
 python tests/test_portfolio_opt.py      # 协方差收缩、五种权重求解、换手与无未来信息, 44 项
+python tests/test_factor_timing.py      # 择时打分、前视检查、敞口缩放、评估统计, 29 项
 python main.py --help                   # 所有命令
 ```
 

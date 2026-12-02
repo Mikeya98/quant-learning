@@ -173,6 +173,32 @@ def test_factor_tune_flags():
     check(args2.period == 5, "默认评估期 5 日")
 
 
+def test_factor_timing_flags():
+    print("\n== factor-timing 参数 ==")
+    parser = cli.build_parser()
+
+    args = parser.parse_args([
+        "factor-timing", "--symbols", "000001,600036",
+        "--method", "trend", "--fast", "10", "--slow", "40",
+        "--threshold", "0.01", "--horizon", "10",
+        "--top", "5", "--rebalance", "5", "--compare",
+    ])
+    check(args.command == "factor-timing", "命令识别")
+    check(args.method == "trend" and args.fast == 10 and args.slow == 40,
+          "择时方法和窗口传进参数表")
+    check(abs(args.threshold - 0.01) < 1e-12, "阈值传进参数表")
+    check(args.horizon == 10 and args.top == 5, "期限/持仓数传进参数表")
+    check(args.compare, "compare 开关解析")
+
+    args2 = parser.parse_args(["factor-timing", "--symbols", "000001,600036"])
+    check(args2.method == "sign" and args2.fast == 20 and args2.slow == 60,
+          "默认 sign / 20 / 60")
+    check(args2.threshold == 0.0 and args2.horizon == 0,
+          "默认阈值 0、期限随调仓周期")
+    check(args2.exec_mode == "next_open" and args2.rebalance == 5,
+          "默认次日开盘、5 日调仓")
+
+
 def test_factor_sensitivity_flags():
     print("\n== factor-sensitivity 参数 ==")
     parser = cli.build_parser()
@@ -288,6 +314,7 @@ def test_factor_blocklength_flags():
 def main():
     test_portfolio_cli_wiring()
     test_factor_portfolio_flags()
+    test_factor_timing_flags()
     test_factor_tune_flags()
     test_factor_sensitivity_flags()
     test_factor_inference_flags()

@@ -54,6 +54,14 @@ from src.strategy.factor_selection import (
 from src.analysis.portfolio_opt import (
     METHODS, rolling_optimized_weights, weight_summary,
 )
+from src.analysis.factor_timing import (
+    METHODS as TIMING_METHODS,
+    apply_timing,
+    format_timing_report,
+    selection_weights,
+    timing_signal,
+    timing_stats,
+)
 
 
 def cmd_fetch(args):
@@ -1278,6 +1286,148 @@ def cmd_factor_portfolio(args):
     return result
 
 
+def cmd_factor_timing(args):
+    """因子择时：用滚动 IC 决定每期是否持仓 (Phase 28)"""
+    symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
+    if len(symbols) < 2:
+        print("因子择时至少需要 2 只股票")
+        return
+
+    start = pd.to_datetime(args.start)
+    end = pd.to_datetime(args.end)
+
+    data = {}
+    for symbol in symbols:
+        try:
+            df = load_csv(symbol, processed=True)
+        except FileNotFoundError:
+            print(f"缺少数据: {symbol}，先运行 fetch-all")
+            return
+        df = df[(df["date"] >= start) & (df["date"] <= end)].reset_index(drop=True)
+        if len(df) < 60:
+            print(f"[WARN] {symbol} 在区间内只有 {len(df)} 条数据，跳过")
+            continue
+        data[symbol] = df
+
+    if len(data) < 2:
+        print("可用标的不够，无法回测")
+        return
+
+    close = pd.DataFrame({
+        s: df.set_index(pd.to_datetime(df["date"]))["close"] for s, df in data.items()
+    }).sort_index()
+    volume = pd.DataFrame({
+        s: df.set_index(pd.to_datetime(df["date"]))["volume"] for s, df in data.items()
+    }).sort_index()
+    turnover = None
+    if all("turnover" in df.columns for df in data.values()):
+        turnover = pd.DataFrame({
+            s: df.set_index(pd.to_datetime(df["date"]))["turnover"]
+            for s, df in data.items()
+        }).sort_index()
+
+    names = [f.strip() for f in args.factors.split(",") if f.strip()] \
+        if args.factors else list(DEFAULT_FACTORS)
+
+    try:
+        score = composite_score(close, volume, turnover,
+                                factors=names, winsorize=args.winsorize,
+                                orthogonalize=args.orthogonalize)
+    except ValueError as e:
+        print(e)
+        return
+
+    horizon = args.horizon or args.rebalance
+    fwd = compute_forward_returns(close, periods=horizon)
+    ic_res = compute_ic(score, fwd)
+    if not ic_res.n_samples:
+        print("IC 样本不足，无法择时")
+        return
+
+    print(f"\n因子择时: {close.shape[1]} 只标的, "
+          f"{close.index[0].date()} ~ {close.index[-1].date()}")
+    print(f"因子: {', '.join(names)}")
+    print(f"IC ({horizon} 日前向收益): mean={ic_res.mean_ic:+.4f}, "
+          f"ICIR={ic_res.icir:+.3f}, t={ic_res.t_stat:+.2f}, "
+          f"胜率={ic_res.positive_ratio:.0%}, n={ic_res.n_samples}")
+
+    selected = select_top(score, top_n=args.top,
+                          rebalance_days=args.rebalance,
+                          min_score=args.min_score)
+    base_weights = selection_weights(selected)
+    signals = signals_from_selection(selected, data)
+
+    methods = [args.method]
+    if args.compare:
+        methods = [m for m in ("sign", "icir", "trend", "raw")
+                   if m not in methods]
+        methods = [args.method] + methods
+
+    def run_weights(weights, label):
+        engine = MultiAssetBacktester(
+            initial_capital=args.capital,
+            rebalance_days=args.rebalance,
+            limit_check=not args.no_limit,
+            max_participation=args.max_participation,
+            align=args.align,
+            exec_mode=args.exec_mode,
+            slippage_model=args.slip_model,
+            impact_coeff=args.impact_coeff,
+            max_impact=args.max_impact,
+        )
+        return engine.run(data, signals, alloc="custom",
+                          custom_weights=weights, strategy_name=label)
+
+    # 基准：永远满仓的因子选股
+    base_res = run_weights(base_weights, "timing:none")
+    base_s = base_res.summary
+
+    rows = [("always", 1.0, 0, ic_res.mean_ic, float("nan"),
+             ic_res.positive_ratio, base_s)]
+
+    for method in methods:
+        exposure = timing_signal(
+            ic_res.ic_series, method=method,
+            fast=args.fast, slow=args.slow,
+            threshold=args.threshold,
+            lag=horizon + 1,          # IC_t 要 t+h 才可得
+        )
+        st = timing_stats(ic_res.ic_series, exposure,
+                          method=method, fast=args.fast,
+                          slow=args.slow, threshold=args.threshold)
+        timed_res = run_weights(apply_timing(base_weights, exposure),
+                                f"timing:{method}")
+        rows.append((method, st.in_market_pct, st.switches,
+                     st.ic_in, st.ic_out, st.hit_rate,
+                     timed_res.summary))
+        print("\n" + format_timing_report(st))
+
+    if args.compare:
+        methods_label = " / ".join(methods)
+        print(f"\n[对比] 同一批选股，不同择时方法 (调仓 {args.rebalance} 日, "
+              f"持有 {args.top} 只, 前视期 {horizon} 日)")
+        print(f"  方法列表: {methods_label}")
+    else:
+        print(f"\n[结果] 方法 {args.method} 与永远满仓对照")
+
+    header = (f"  {'方法':<8} {'持仓%':>6} {'切换':>4} {'IC持仓':>8} "
+              f"{'IC空仓':>8} {'命中':>6} {'总收益%':>8} {'年化%':>7} "
+              f"{'回撤%':>7} {'Sharpe':>7} {'换手x':>7} {'交易':>5}")
+    print(header)
+    print("  " + "-" * (len(header) - 2))
+    for method, in_mkt, switches, ic_in, ic_out, hit, s in rows:
+        ic_out_s = "  --  " if pd.isna(ic_out) else f"{ic_out:+.4f}"
+        print(f"  {method:<8} {in_mkt:>6.0%} {switches:>4} {ic_in:>+8.4f} "
+              f"{ic_out_s:>8} {hit:>6.0%} "
+              f"{s['total_return_pct']:>8.2f} {s['annual_return_pct']:>7.2f} "
+              f"{s['max_drawdown_pct']:>7.2f} {s['sharpe_ratio']:>7.2f} "
+              f"{s['turnover_x']:>7.1f} {s['n_trades']:>5}")
+
+    print(f"\n  基准 (等权买入持有): {base_s['benchmark_return_pct']:+.2f}%")
+
+    return base_res
+
+
 def cmd_factor_optimize(args):
     """组合权重优化 → 组合回测 (Phase 27)"""
     symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
@@ -1772,6 +1922,56 @@ def build_parser():
     p_fp.add_argument("--costs", action="store_true",
                       help="打印交易成本拆分")
 
+    # factor-timing 命令 (Phase 28): 用滚动 IC 决定每期是否持仓
+    p_fm = subparsers.add_parser("factor-timing",
+                                 help="因子择时：滚动 IC 决定持仓/空仓")
+    p_fm.add_argument("--symbols", required=True,
+                      help="股票代码列表，逗号分隔")
+    p_fm.add_argument("--factors", default="",
+                      help="因子，逗号分隔（默认动量+反转+低波）")
+    p_fm.add_argument("--method", choices=list(TIMING_METHODS),
+                      default="sign",
+                      help="择时方法（默认 sign: IC 均值 > 阈值）")
+    p_fm.add_argument("--fast", type=int, default=20,
+                      help="短期 IC 窗口（默认 20）")
+    p_fm.add_argument("--slow", type=int, default=60,
+                      help="trend 方法的长期窗口（默认 60）")
+    p_fm.add_argument("--threshold", type=float, default=0.0,
+                      help="择时分数阈值（默认 0）")
+    p_fm.add_argument("--horizon", type=int, default=0,
+                      help="IC 前向收益期（默认与 --rebalance 相同）")
+    p_fm.add_argument("--top", type=int, default=3,
+                      help="每期持有几只（默认 3）")
+    p_fm.add_argument("--rebalance", type=int, default=5,
+                      help="调仓周期，交易日（默认 5）")
+    p_fm.add_argument("--min-score", type=float, default=None,
+                      help="合成分数下限（默认不设）")
+    p_fm.add_argument("--winsorize", action="store_true",
+                      help="每日分位缩尾（1%%/99%%）")
+    p_fm.add_argument("--orthogonalize", action="store_true",
+                      help="按 --factors 顺序逐日正交化后再合成")
+    p_fm.add_argument("--compare", action="store_true",
+                      help="同时跑 sign/icir/trend/raw 四种方法对照")
+    p_fm.add_argument("--capital", type=float, default=100000,
+                      help="初始资金（默认 100000）")
+    p_fm.add_argument("--no-limit", action="store_true",
+                      help="关闭涨跌停拦截")
+    p_fm.add_argument("--max-participation", type=float, default=0.10,
+                      help="单日成交额占比上限（默认 0.10）")
+    p_fm.add_argument("--slip-model", choices=["fixed", "sqrt"],
+                      default="fixed", help="滑点模型")
+    p_fm.add_argument("--impact-coeff", type=float, default=0.01,
+                      help="平方根冲击系数")
+    p_fm.add_argument("--max-impact", type=float, default=0.05,
+                      help="冲击率上限")
+    p_fm.add_argument("--exec", dest="exec_mode",
+                      choices=["close", "next_open"], default="next_open",
+                      help="成交价（默认次日开盘）")
+    p_fm.add_argument("--align", choices=["union", "intersection"],
+                      default="union", help="多标的数据对齐方式")
+    p_fm.add_argument("--start", default="20190101", help="起始日期 YYYYMMDD")
+    p_fm.add_argument("--end", default="20241231", help="结束日期 YYYYMMDD")
+
     # factor-tune 命令 (v0.20): IC 窗口 walk-forward 调参
     p_ft = subparsers.add_parser("factor-tune",
                                  help="IC 窗口的 walk-forward 样本外调参")
@@ -2008,6 +2208,8 @@ def main():
         cmd_factor_band(args)
     elif args.command == "factor-portfolio":
         cmd_factor_portfolio(args)
+    elif args.command == "factor-timing":
+        cmd_factor_timing(args)
     elif args.command == "factor-optimize":
         cmd_factor_optimize(args)
     elif args.command == "universe":
