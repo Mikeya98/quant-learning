@@ -59,6 +59,9 @@ class MultiAssetBacktester:
         self,
         initial_capital: float = 100000.0,
         commission_rate: float = 0.00025,
+        min_commission: float = 5.0,
+        stamp_duty_rate: float = 0.001,
+        transfer_fee_rate: float = 0.00001,
         slippage: float = 0.001,
         rebalance_days: int = 5,
         min_weight_change: float = 0.02,
@@ -70,15 +73,23 @@ class MultiAssetBacktester:
         slippage_model: str = "fixed",
         impact_coeff: float = 0.01,
         max_impact: float = 0.05,
+        t_plus_one: bool = True,
     ):
         self.initial_capital = initial_capital
         self.broker = Broker(
             commission_rate=commission_rate,
+            min_commission=min_commission,
             slippage=slippage,
+            stamp_duty_rate=stamp_duty_rate,
+            transfer_fee_rate=transfer_fee_rate,
             slippage_model=slippage_model,
             impact_coeff=impact_coeff,
             max_impact=max_impact,
         )
+        # T+1 开关。日线、每天只在收盘调一次仓时，买入和卖出不会发生在
+        # 同一天（循环里先卖后买），所以这个开关在当前模型里通常看不出
+        # 差异；保留它是为了让假设阶梯能显式地跑一遍、而不是只在文档里说。
+        self.t_plus_one = t_plus_one
         self.rebalance_days = max(1, rebalance_days)
         self.min_weight_change = min_weight_change
         self.limit_check = limit_check
@@ -413,7 +424,7 @@ class MultiAssetBacktester:
                         continue
                     if exiting and cur_val <= 0:
                         continue
-                    if buy_date[s] == date:
+                    if self.t_plus_one and buy_date[s] == date:
                         continue                      # 今天买的, T+1 不能卖
                     if not bool(tradable[s].iloc[i]):
                         blocked_suspension += 1       # 停牌, 卖不出去
@@ -612,6 +623,12 @@ class MultiAssetBacktester:
             "slippage_model": self.broker.slippage_model,
             "impact_coeff": self.broker.impact_coeff,
             "max_impact": self.broker.max_impact,
+            "t_plus_one": self.t_plus_one,
+            "commission_rate": self.broker.commission_rate,
+            "min_commission": self.broker.min_commission,
+            "stamp_duty_rate": self.broker.stamp_duty_rate,
+            "transfer_fee_rate": self.broker.transfer_fee_rate,
+            "slippage": self.broker.slippage,
         }
 
         return PortfolioResult(

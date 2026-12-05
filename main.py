@@ -62,6 +62,12 @@ from src.analysis.factor_timing import (
     timing_signal,
     timing_stats,
 )
+from src.analysis.backtest_assumptions import (
+    format_ladder_report,
+    plot_ladder,
+    run_ladder,
+    save_ladder_csv,
+)
 
 
 def cmd_fetch(args):
@@ -1286,6 +1292,97 @@ def cmd_factor_portfolio(args):
     return result
 
 
+def cmd_assumptions(args):
+    """回测假设阶梯：同一套信号，逐层加上执行假设"""
+    symbols = [s.strip() for s in (args.symbols or "").split(",") if s.strip()]
+    if not symbols and args.universe:
+        pool = pd.read_csv(args.universe, dtype={"symbol": str},
+                           encoding="utf-8-sig")
+        symbols = [str(s).zfill(6) for s in pool["symbol"].tolist()]
+    if len(symbols) < 2:
+        print("至少需要 2 只股票（用 --symbols 或 --universe 指定）")
+        return
+
+    start = pd.to_datetime(args.start)
+    end = pd.to_datetime(args.end)
+
+    data = {}
+    for symbol in symbols:
+        try:
+            df = load_csv(symbol, processed=True)
+        except FileNotFoundError:
+            continue
+        df = df[(df["date"] >= start) & (df["date"] <= end)].reset_index(drop=True)
+        if len(df) < 60:
+            continue
+        data[symbol] = df
+
+    # 只保留区间完整的标的：个别次新股会把所有标的的共同交易日拖到
+    # 它的上市日之后，2019 年的数据就白下了。行数太少的还要再剔一次，
+    # 长期停牌复牌当天的跳空会被当成策略收益（盐湖股份 2021-08-10 就是
+    # 例子：停牌一年半后复牌，单日把组合拉高 23%）。
+    total = len(data)
+    data = {
+        s: df for s, df in data.items()
+        if df["date"].iloc[0] <= start + pd.Timedelta(days=10)
+        and df["date"].iloc[-1] >= end - pd.Timedelta(days=10)
+        and len(df) >= 1400
+    }
+    if len(data) < total:
+        print(f"[过滤] 剔除 {total - len(data)} 只区间不完整或长期停牌的标的")
+
+    if len(data) < 2:
+        print("可用标的不够（先确认 processed 数据已下载）")
+        return
+
+    close = pd.DataFrame({
+        s: df.set_index("date")["close"] for s, df in data.items()
+    }).sort_index()
+    volume = pd.DataFrame({
+        s: df.set_index("date")["volume"] for s, df in data.items()
+    }).sort_index()
+    turnover = None
+    if all("turnover" in df.columns for df in data.values()):
+        turnover = pd.DataFrame({
+            s: df.set_index("date")["turnover"] for s, df in data.items()
+        }).sort_index()
+
+    names = [f.strip() for f in args.factors.split(",") if f.strip()] \
+        if args.factors else list(DEFAULT_FACTORS)
+
+    score = composite_score(close, volume, turnover, factors=names)
+    selected = select_top(score, top_n=args.top,
+                          rebalance_days=args.rebalance)
+    stats = selection_turnover(selected)
+    signals = signals_from_selection(selected, data)
+
+    print(f"\n回测假设阶梯: {len(data)} 只标的, "
+          f"{close.index[0].date()} ~ {close.index[-1].date()}")
+    print(f"因子: {', '.join(names)}，每 {args.rebalance} 个交易日取前 "
+          f"{args.top} 只，平均持仓 {stats['avg_names']:.1f} 只")
+
+    ladder = run_ladder(
+        data, signals,
+        rebalance_days=args.rebalance,
+        initial_capital=args.capital,
+        progress=print,
+    )
+    print("\n" + format_ladder_report(ladder))
+
+    out = args.output or os.path.join(
+        "data", "reports",
+        f"assumptions_{pd.Timestamp.now():%Y%m%d_%H%M}.csv")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    save_ladder_csv(ladder, out)
+    print(f"\n[done] 阶梯明细已保存: {out}")
+
+    if args.chart:
+        os.makedirs(os.path.dirname(args.chart) or ".", exist_ok=True)
+        plot_ladder(ladder, args.chart)
+        print(f"[done] 净值曲线已保存: {args.chart}")
+    return ladder
+
+
 def cmd_factor_timing(args):
     """因子择时：用滚动 IC 决定每期是否持仓 (Phase 28)"""
     symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
@@ -1922,6 +2019,30 @@ def build_parser():
     p_fp.add_argument("--costs", action="store_true",
                       help="打印交易成本拆分")
 
+    # assumptions 命令 (Phase 29): 同一个策略逐层加执行假设
+    p_as = subparsers.add_parser(
+        "assumptions", help="回测假设阶梯（逐层加成本/滑点/T+1/成交约束）")
+    p_as.add_argument("--symbols",
+                      help="股票代码列表，逗号分隔")
+    p_as.add_argument("--universe",
+                      help="股票池 CSV（含 symbol 列），与 --symbols 二选一")
+    p_as.add_argument("--factors", default="",
+                      help="因子，逗号分隔（默认动量+反转+低波）")
+    p_as.add_argument("--top", type=int, default=10,
+                      help="每期持有几只（默认 10）")
+    p_as.add_argument("--rebalance", type=int, default=10,
+                      help="调仓周期，交易日（默认 10）")
+    p_as.add_argument("--capital", type=float, default=100000,
+                      help="初始资金（默认 100000）")
+    p_as.add_argument("--start", default="20190101",
+                      help="起始日期 YYYYMMDD")
+    p_as.add_argument("--end", default="20241231",
+                      help="结束日期 YYYYMMDD")
+    p_as.add_argument("--output",
+                      help="明细 CSV 路径（默认 data/reports/assumptions_*.csv）")
+    p_as.add_argument("--chart",
+                      help="净值曲线 PNG 路径（给了才画）")
+
     # factor-timing 命令 (Phase 28): 用滚动 IC 决定每期是否持仓
     p_fm = subparsers.add_parser("factor-timing",
                                  help="因子择时：滚动 IC 决定持仓/空仓")
@@ -2208,6 +2329,8 @@ def main():
         cmd_factor_band(args)
     elif args.command == "factor-portfolio":
         cmd_factor_portfolio(args)
+    elif args.command == "assumptions":
+        cmd_assumptions(args)
     elif args.command == "factor-timing":
         cmd_factor_timing(args)
     elif args.command == "factor-optimize":

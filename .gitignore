@@ -30,3 +30,8 @@ reports/
 
 # Generated universe snapshot (changes daily)
 data/meta/universe.csv
+data/meta/universe300.csv
+data/meta/universe_backup_*.csv
+
+# Run logs
+data/logs/
