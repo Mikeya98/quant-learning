@@ -1292,13 +1292,38 @@ def cmd_factor_portfolio(args):
     return result
 
 
-def cmd_assumptions(args):
-    """回测假设阶梯：同一套信号，逐层加上执行假设"""
-    symbols = [s.strip() for s in (args.symbols or "").split(",") if s.strip()]
-    if not symbols and args.universe:
-        pool = pd.read_csv(args.universe, dtype={"symbol": str},
+def resolve_symbols(symbols_arg, universe_path):
+    """--symbols 逗号列表，或 --universe CSV（至少含 symbol 列）"""
+    symbols = [s.strip() for s in (symbols_arg or "").split(",") if s.strip()]
+    if not symbols and universe_path:
+        pool = pd.read_csv(universe_path, dtype={"symbol": str},
                            encoding="utf-8-sig")
         symbols = [str(s).zfill(6) for s in pool["symbol"].tolist()]
+    return symbols
+
+
+def filter_full_range(data, start, end, min_rows=1400):
+    """只保留覆盖整个区间的标的（Phase 29 的口径）
+
+    次新股会把所有股票的共同交易日拖到它的上市日之后；长期停牌复牌
+    当天的跳空又会被当成策略收益（盐湖股份 2021-08-10 就是例子）。
+    这两类标的和假设本身无关，单独剔除。
+    """
+    total = len(data)
+    kept = {
+        s: df for s, df in data.items()
+        if pd.to_datetime(df["date"].iloc[0]) <= start + pd.Timedelta(days=10)
+        and pd.to_datetime(df["date"].iloc[-1]) >= end - pd.Timedelta(days=10)
+        and len(df) >= min_rows
+    }
+    if len(kept) < total:
+        print(f"[过滤] 剔除 {total - len(kept)} 只区间不完整或长期停牌的标的")
+    return kept
+
+
+def cmd_assumptions(args):
+    """回测假设阶梯：同一套信号，逐层加上执行假设"""
+    symbols = resolve_symbols(args.symbols, args.universe)
     if len(symbols) < 2:
         print("至少需要 2 只股票（用 --symbols 或 --universe 指定）")
         return
@@ -1317,19 +1342,7 @@ def cmd_assumptions(args):
             continue
         data[symbol] = df
 
-    # 只保留区间完整的标的：个别次新股会把所有标的的共同交易日拖到
-    # 它的上市日之后，2019 年的数据就白下了。行数太少的还要再剔一次，
-    # 长期停牌复牌当天的跳空会被当成策略收益（盐湖股份 2021-08-10 就是
-    # 例子：停牌一年半后复牌，单日把组合拉高 23%）。
-    total = len(data)
-    data = {
-        s: df for s, df in data.items()
-        if df["date"].iloc[0] <= start + pd.Timedelta(days=10)
-        and df["date"].iloc[-1] >= end - pd.Timedelta(days=10)
-        and len(df) >= 1400
-    }
-    if len(data) < total:
-        print(f"[过滤] 剔除 {total - len(data)} 只区间不完整或长期停牌的标的")
+    data = filter_full_range(data, start, end)
 
     if len(data) < 2:
         print("可用标的不够（先确认 processed 数据已下载）")
@@ -1383,28 +1396,53 @@ def cmd_assumptions(args):
     return ladder
 
 
+def exposure_return_split(result, exposure):
+    """用 always 组合的日收益，看择时持仓/空仓日各自的平均收益 (bp)
+
+    择时在空仓日放弃的就是这个收益。如果空仓日的平均收益是正的,
+    说明它躲开的不是下跌, 而是上涨。
+    """
+    eq = result.equity_df.copy()
+    eq["date"] = pd.to_datetime(eq["date"])
+    ret = eq.set_index("date")["equity"].pct_change(fill_method=None)
+    exp = exposure.reindex(ret.index).fillna(0.0)
+    in_mask = exp > 0.5
+    out_mask = ~in_mask
+
+    in_bp = ret[in_mask].mean() * 10000 if in_mask.any() else float("nan")
+    out_bp = ret[out_mask].mean() * 10000 if out_mask.any() else float("nan")
+    return in_bp, out_bp
+
+
 def cmd_factor_timing(args):
     """因子择时：用滚动 IC 决定每期是否持仓 (Phase 28)"""
-    symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
+    symbols = resolve_symbols(args.symbols, getattr(args, "universe", None))
     if len(symbols) < 2:
-        print("因子择时至少需要 2 只股票")
+        print("因子择时至少需要 2 只股票（用 --symbols 或 --universe 指定）")
         return
 
     start = pd.to_datetime(args.start)
     end = pd.to_datetime(args.end)
 
     data = {}
+    missing = 0
     for symbol in symbols:
         try:
             df = load_csv(symbol, processed=True)
         except FileNotFoundError:
-            print(f"缺少数据: {symbol}，先运行 fetch-all")
-            return
+            missing += 1
+            continue
         df = df[(df["date"] >= start) & (df["date"] <= end)].reset_index(drop=True)
         if len(df) < 60:
             print(f"[WARN] {symbol} 在区间内只有 {len(df)} 条数据，跳过")
             continue
         data[symbol] = df
+
+    if missing:
+        print(f"[WARN] {missing} 只标的没有本地数据，已跳过")
+
+    if getattr(args, "universe", None):
+        data = filter_full_range(data, start, end)
 
     if len(data) < 2:
         print("可用标的不够，无法回测")
@@ -1480,7 +1518,17 @@ def cmd_factor_timing(args):
     base_s = base_res.summary
 
     rows = [("always", 1.0, 0, ic_res.mean_ic, float("nan"),
-             ic_res.positive_ratio, base_s)]
+             ic_res.positive_ratio, float("nan"), float("nan"), base_s)]
+
+    # 对照: 恒定 50% 敞口。它不是择时, 只是把仓位砍半。
+    # 如果某个择时方法的收益和它差不多, 那这个方法就没有提供方向信息。
+    if args.compare:
+        half_exp = pd.Series(0.5, index=base_weights.index)
+        half_res = run_weights(apply_timing(base_weights, half_exp),
+                               "timing:half")
+        rows.append(("half", 0.5, 0, float("nan"), float("nan"),
+                     float("nan"), float("nan"), float("nan"),
+                     half_res.summary))
 
     for method in methods:
         exposure = timing_signal(
@@ -1494,9 +1542,10 @@ def cmd_factor_timing(args):
                           slow=args.slow, threshold=args.threshold)
         timed_res = run_weights(apply_timing(base_weights, exposure),
                                 f"timing:{method}")
+        in_bp, out_bp = exposure_return_split(base_res, exposure)
         rows.append((method, st.in_market_pct, st.switches,
                      st.ic_in, st.ic_out, st.hit_rate,
-                     timed_res.summary))
+                     in_bp, out_bp, timed_res.summary))
         print("\n" + format_timing_report(st))
 
     if args.compare:
@@ -1508,14 +1557,20 @@ def cmd_factor_timing(args):
         print(f"\n[结果] 方法 {args.method} 与永远满仓对照")
 
     header = (f"  {'方法':<8} {'持仓%':>6} {'切换':>4} {'IC持仓':>8} "
-              f"{'IC空仓':>8} {'命中':>6} {'总收益%':>8} {'年化%':>7} "
-              f"{'回撤%':>7} {'Sharpe':>7} {'换手x':>7} {'交易':>5}")
+              f"{'IC空仓':>8} {'命中':>6} {'持仓bp':>7} {'空仓bp':>7} "
+              f"{'总收益%':>8} {'年化%':>7} {'回撤%':>7} {'Sharpe':>7} "
+              f"{'换手x':>7} {'交易':>5}")
     print(header)
     print("  " + "-" * (len(header) - 2))
-    for method, in_mkt, switches, ic_in, ic_out, hit, s in rows:
+    for (method, in_mkt, switches, ic_in, ic_out, hit,
+         in_bp, out_bp, s) in rows:
+        ic_in_s = "  --  " if pd.isna(ic_in) else f"{ic_in:+.4f}"
         ic_out_s = "  --  " if pd.isna(ic_out) else f"{ic_out:+.4f}"
-        print(f"  {method:<8} {in_mkt:>6.0%} {switches:>4} {ic_in:>+8.4f} "
-              f"{ic_out_s:>8} {hit:>6.0%} "
+        hit_s = "  --  " if pd.isna(hit) else f"{hit:.0%}"
+        in_bp_s = "  --  " if pd.isna(in_bp) else f"{in_bp:+.1f}"
+        out_bp_s = "  --  " if pd.isna(out_bp) else f"{out_bp:+.1f}"
+        print(f"  {method:<8} {in_mkt:>6.0%} {switches:>4} {ic_in_s:>8} "
+              f"{ic_out_s:>8} {hit_s:>6} {in_bp_s:>7} {out_bp_s:>7} "
               f"{s['total_return_pct']:>8.2f} {s['annual_return_pct']:>7.2f} "
               f"{s['max_drawdown_pct']:>7.2f} {s['sharpe_ratio']:>7.2f} "
               f"{s['turnover_x']:>7.1f} {s['n_trades']:>5}")
@@ -2046,8 +2101,10 @@ def build_parser():
     # factor-timing 命令 (Phase 28): 用滚动 IC 决定每期是否持仓
     p_fm = subparsers.add_parser("factor-timing",
                                  help="因子择时：滚动 IC 决定持仓/空仓")
-    p_fm.add_argument("--symbols", required=True,
-                      help="股票代码列表，逗号分隔")
+    p_fm.add_argument("--symbols",
+                      help="股票代码列表，逗号分隔（与 --universe 二选一）")
+    p_fm.add_argument("--universe",
+                      help="股票池 CSV（含 symbol 列），与 --symbols 二选一")
     p_fm.add_argument("--factors", default="",
                       help="因子，逗号分隔（默认动量+反转+低波）")
     p_fm.add_argument("--method", choices=list(TIMING_METHODS),
