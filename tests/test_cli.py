@@ -197,6 +197,19 @@ def test_factor_timing_flags():
           "默认阈值 0、期限随调仓周期")
     check(args2.exec_mode == "next_open" and args2.rebalance == 5,
           "默认次日开盘、5 日调仓")
+    check(args2.exposure == "binary" and args2.exposure_window == 60,
+          "默认二值敞口 / 窗口 60")
+
+    args3 = parser.parse_args([
+        "factor-timing", "--symbols", "000001,600036",
+        "--exposure", "rank", "--exposure-window", "40",
+        "--exposure-scale", "0.02", "--exposure-compare",
+    ])
+    check(args3.exposure == "rank" and args3.exposure_window == 40,
+          "连续敞口模式与窗口传进参数表")
+    check(abs(args3.exposure_scale - 0.02) < 1e-12,
+          "固定标准化尺度传进参数表")
+    check(args3.exposure_compare, "敞口模式对照开关解析")
 
 
 def test_factor_sensitivity_flags():

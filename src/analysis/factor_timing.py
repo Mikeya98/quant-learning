@@ -22,11 +22,23 @@
    - raw:   最近一个已实现的 IC > threshold
 
 3. 敞口
-   分数 > 阈值 → 1（持有选股组合），否则 → 0（空仓）。
-   敞口乘到选股权重上；0 就是全部落回现金。
+   二值版本（Phase 28）：分数 > 阈值 → 1（持有选股组合），否则 → 0
+   （空仓）。敞口乘到选股权重上；0 就是全部落回现金。
+
+   Phase 31 增加连续敞口：分数先按滚动尺度标准化，再映射到 [0, 1]。
+   二值择时的毛病是"一刀切"——IC 只是略低于阈值就把仓位清空，
+   而大池子复验显示切错的时点往往正好躲开上涨。连续敞口让仓位
+   随信号强弱变化，同时保留均值匹配对照（同样平均仓位的恒定敞口），
+   用来区分"信息量"和"仓位高低"。
+
+   连续映射（z = (score - threshold) / scale）：
+     - linear: 0.5 + 0.5 z，截断到 [0, 1]
+     - tanh:   0.5 (1 + tanh(z))，平滑、两端饱和
+     - rank:   score 在滚动 window 个历史分数中的分位
 
 这里刻意不做"用全样本 IC 均值定阈值"这类事后调参：阈值默认 0，
-所有方法都只使用信号日之前已经实现的 IC。
+所有方法都只使用信号日之前已经实现的 IC。scale 同理，默认用
+滚动标准差，只看过去。
 """
 
 from __future__ import annotations
@@ -43,16 +55,22 @@ __all__ = [
     "timing_signal",
     "selection_weights",
     "apply_timing",
+    "matched_constant",
     "timing_stats",
     "format_timing_report",
 ]
 
 METHODS = ("sign", "icir", "trend", "raw")
+EXPOSURE_MODES = ("binary", "linear", "tanh", "rank")
 
 
-def _validate(method: str, fast: int, slow: int) -> None:
+def _validate(method: str, fast: int, slow: int,
+              exposure: str = "binary") -> None:
     if method not in METHODS:
         raise ValueError(f"未知择时方法: {method}（可用 {', '.join(METHODS)}）")
+    if exposure not in EXPOSURE_MODES:
+        raise ValueError(
+            f"未知敞口模式: {exposure}（可用 {', '.join(EXPOSURE_MODES)}）")
     if fast <= 0:
         raise ValueError("fast 必须为正")
     if method == "trend" and slow <= fast:
@@ -96,6 +114,12 @@ def timing_score(
     return score
 
 
+def _std_scale(score: pd.Series, window: int) -> pd.Series:
+    """滚动标准差，只用当前及过去的值。窗口零方差时视为缺失。"""
+    std = score.rolling(window, min_periods=max(2, window // 2)).std(ddof=1)
+    return std.replace(0.0, np.nan)
+
+
 def timing_signal(
     ic: pd.Series,
     *,
@@ -104,13 +128,46 @@ def timing_signal(
     slow: int = 60,
     threshold: float = 0.0,
     lag: int = 0,
+    exposure: str = "binary",
+    scale: Optional[float] = None,
+    window: int = 60,
 ) -> pd.Series:
-    """择时敞口：1 = 持有，0 = 空仓。预热期和缺失值一律 0。"""
+    """择时敞口。
+
+    exposure="binary"：1 = 持有，0 = 空仓（Phase 28 行为不变）。
+    其余模式返回 [0, 1] 的连续敞口；预热期和缺失值一律 0。
+    scale 为 None 时用 score 的滚动标准差（window 个已实现分数）。
+    """
+    _validate(method, fast, slow, exposure)
     score = timing_score(ic, method=method, fast=fast, slow=slow, lag=lag)
-    exposure = (score > threshold).astype(float)
-    exposure[score.isna()] = 0.0
-    exposure.name = "exposure"
-    return exposure
+
+    if exposure == "binary":
+        out = (score > threshold).astype(float)
+        out[score.isna()] = 0.0
+        out.name = "exposure"
+        return out
+
+    if exposure == "rank":
+        out = score.rolling(
+            window, min_periods=max(2, window // 2)
+        ).rank(pct=True)
+    else:
+        denom = (_std_scale(score, window) if scale is None
+                 else pd.Series(float(scale), index=score.index))
+        z = (score - threshold) / denom
+        if exposure == "linear":
+            out = (0.5 + 0.5 * z).clip(0.0, 1.0)
+        else:  # tanh
+            out = 0.5 * (1.0 + np.tanh(z))
+        # 分数零方差（例如 IC 长期恒定）时无从标准化，退回二值判断
+        fallback = (score > threshold).astype(float)
+        out = out.where(denom.notna(), fallback)
+
+    out = out.astype(float)
+    out[score.isna()] = 0.0
+    out = out.fillna(0.0)
+    out.name = "exposure"
+    return out
 
 
 def selection_weights(selected: pd.DataFrame) -> pd.DataFrame:
@@ -135,6 +192,24 @@ def apply_timing(
     return timed.fillna(0.0)
 
 
+def matched_constant(
+    exposure: pd.Series,
+    score: pd.Series,
+) -> pd.Series:
+    """与原敞口平均仓位相同的恒定敞口。
+
+    只取信号有效的日期（score 非缺失）求均值；预热期仍为 0。
+    这用来检验连续敞口是否比"同样平均仓位的固定仓位"多赚了钱。
+    如果跑不过它, 说明信号只改变了平均仓位, 没有方向信息。
+    """
+    valid = score.reindex(exposure.index).notna()
+    mean = float(exposure[valid].mean()) if valid.any() else 0.0
+    const = pd.Series(0.0, index=exposure.index)
+    const[valid] = mean
+    const.name = "exposure"
+    return const
+
+
 @dataclass
 class TimingStats:
     method: str
@@ -148,6 +223,8 @@ class TimingStats:
     ic_out: float               # 空仓日的平均 IC
     hit_rate: float             # 看多且 IC>0，或空仓且 IC<=0 的比例
     n_evaluated: int
+    avg_exposure: float = float("nan")      # 有效信号期的平均敞口
+    exposure_turnover: float = float("nan") # 敞口逐日变化量之和
 
     def as_dict(self) -> dict:
         return {
@@ -157,6 +234,8 @@ class TimingStats:
             "ic_in": self.ic_in,
             "ic_out": self.ic_out,
             "hit_rate": self.hit_rate,
+            "avg_exposure": self.avg_exposure,
+            "exposure_turnover": self.exposure_turnover,
         }
 
 
@@ -195,12 +274,18 @@ def timing_stats(
     correct = ((exp & (ic_v > 0)) | (~exp & (ic_v <= 0)))
     hit_rate = float(correct.mean())
 
+    exp_value = evaluated["exp"].astype(float)
+    avg_exposure = float(exp_value.mean())
+    exposure_turnover = float(exp_value.diff().abs().sum())
+
     return TimingStats(
         method=method, fast=fast, slow=slow, threshold=threshold,
         in_market_pct=in_market, switches=switches,
         n_days=int(len(evaluated)),
         ic_in=ic_in, ic_out=ic_out, hit_rate=hit_rate,
         n_evaluated=int(len(evaluated)),
+        avg_exposure=avg_exposure,
+        exposure_turnover=exposure_turnover,
     )
 
 
@@ -215,4 +300,11 @@ def format_timing_report(stats: TimingStats) -> str:
         f"空仓日平均 IC: {stats.ic_out:+.4f}  "
         f"方向命中率: {stats.hit_rate:.1%}",
     ]
+    if not (np.isnan(stats.avg_exposure) or
+            np.isnan(stats.exposure_turnover)):
+        lines.insert(
+            2,
+            f"  平均敞口: {stats.avg_exposure:.1%}  "
+            f"敞口变化: {stats.exposure_turnover:.2f}",
+        )
     return "\n".join(lines)

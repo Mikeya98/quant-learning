@@ -21,9 +21,11 @@ import numpy as np
 import pandas as pd
 
 from src.analysis.factor_timing import (
+    EXPOSURE_MODES,
     METHODS,
     apply_timing,
     format_timing_report,
+    matched_constant,
     selection_weights,
     timing_score,
     timing_signal,
@@ -194,6 +196,85 @@ def main():
           "敞口=0 时 A 仓位为 0")
     check(res_off.weights_df.iloc[65]["A"] > 0.9,
           "恢复敞口后重新建仓")
+
+    # ---------- 8. 连续敞口 (Phase 31) ----------
+    print("\n── 连续敞口 ──")
+    check(set(EXPOSURE_MODES) == {"binary", "linear", "tanh", "rank"},
+          "四种敞口模式齐全")
+
+    # tanh 关于 0 对称: 正负两段各 20 天, 滚动 10 日均值恰好在
+    # 交界处跨过 0; 此时历史方差不为 0 → 敞口应当是 0.5
+    cross = pd.Series(np.r_[np.full(20, 0.01), np.full(100, -0.01)],
+                      index=dates)
+    exp_tanh0 = timing_signal(cross, method="sign", fast=10,
+                              exposure="tanh", window=20)
+    check(abs(exp_tanh0.iloc[24] - 0.5) < 1e-6,
+          "tanh: 分数为 0 时敞口 0.5")
+
+    # 分数长期为正且方差极小时, 标准化退化, 退回二值 → 满仓
+    const_pos = pd.Series(0.05, index=dates)
+    exp_lin_c = timing_signal(const_pos, method="sign", fast=10,
+                              exposure="linear", window=20)
+    check(exp_lin_c.iloc[40] == 1.0, "linear: 零方差正 IC 退回满仓")
+    exp_tanh_c = timing_signal(const_pos, method="sign", fast=10,
+                               exposure="tanh", window=20)
+    check(exp_tanh_c.iloc[40] == 1.0, "tanh: 零方差正 IC 退回满仓")
+
+    # 连续敞口必须有界
+    for mode in ("linear", "tanh", "rank"):
+        e = timing_signal(rnd_ic, method="sign", fast=20,
+                          exposure=mode, window=30)
+        check(e.between(0.0, 1.0).all(), f"{mode}: 敞口在 [0, 1]")
+
+    # 分数越高敞口越大: 用同一段历史, 把最后一个分数改大/改小
+    ramp = pd.Series(np.r_[np.linspace(-0.04, 0.04, 60),
+                           np.zeros(60)], index=dates)
+    hi_ic = ramp.copy()
+    hi_ic.iloc[60:70] = 0.09
+    lo_ic = ramp.copy()
+    lo_ic.iloc[60:70] = -0.09
+    e_hi = timing_signal(hi_ic, method="raw", fast=1, exposure="linear",
+                         scale=0.05)
+    e_lo = timing_signal(lo_ic, method="raw", fast=1, exposure="linear",
+                         scale=0.05)
+    check(e_hi.iloc[69] > e_lo.iloc[69],
+          "linear: 分数更高 → 敞口更大")
+
+    # rank: 窗口内的历史分位。V 形分数: 前半段一路走低, 后半段走高
+    vee = pd.Series(np.r_[np.linspace(0.05, -0.05, 60),
+                          np.linspace(-0.05, 0.05, 60)], index=dates)
+    exp_rank = timing_signal(vee, method="raw", fast=1,
+                             exposure="rank", window=20)
+    check(exp_rank.iloc[-1] > 0.9, "rank: 反弹到窗口最高 → 接近 1")
+    check(exp_rank.iloc[40] < 0.2, "rank: 下跌段分数在窗口里排得低")
+
+    # 前视检查: 改未来 IC 不影响连续敞口的历史
+    e0 = timing_signal(rnd_ic, method="sign", fast=20, lag=6,
+                       exposure="tanh", window=30)
+    changed = rnd_ic.copy()
+    changed.iloc[60:] = 999.0
+    e1 = timing_signal(changed, method="sign", fast=20, lag=6,
+                       exposure="tanh", window=30)
+    check(e0.iloc[:60].equals(e1.iloc[:60]),
+          "连续敞口: 改未来 IC, 过去敞口不变")
+
+    # 均值匹配对照
+    exp_mix = pd.Series(0.0, index=dates)
+    exp_mix.iloc[10:] = np.linspace(0.1, 0.9, len(dates) - 10)
+    sc_mix = pd.Series(np.nan, index=dates)
+    sc_mix.iloc[10:] = 0.01
+    const_mix = matched_constant(exp_mix, sc_mix)
+    valid_mean = exp_mix.iloc[10:].mean()
+    check(abs(const_mix.iloc[10:] - valid_mean).max() < 1e-12,
+          "均值匹配: 有效期敞口等于原敞口均值")
+    check(const_mix.iloc[:10].eq(0).all(),
+          "均值匹配: 预热期仍为空仓")
+
+    st_cont = timing_stats(ic_eval, exp_mix, method="sign", fast=20)
+    check(abs(st_cont.avg_exposure -
+              exp_mix[ic_eval.notna()].mean()) < 1e-12,
+          "统计: 平均敞口按有效日期计算")
+    check(st_cont.exposure_turnover > 0, "统计: 敞口变化量非负")
 
     print(f"\n  因子择时测试: {PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0

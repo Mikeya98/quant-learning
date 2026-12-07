@@ -55,10 +55,13 @@ from src.analysis.portfolio_opt import (
     METHODS, rolling_optimized_weights, weight_summary,
 )
 from src.analysis.factor_timing import (
+    EXPOSURE_MODES as TIMING_EXPOSURES,
     METHODS as TIMING_METHODS,
     apply_timing,
     format_timing_report,
+    matched_constant,
     selection_weights,
+    timing_score,
     timing_signal,
     timing_stats,
 )
@@ -1497,6 +1500,11 @@ def cmd_factor_timing(args):
         methods = [m for m in ("sign", "icir", "trend", "raw")
                    if m not in methods]
         methods = [args.method] + methods
+    if args.exposure_compare:
+        # 敞口模式对照固定在同一择时方法下，避免 4×4 组合刷屏
+        methods = [args.method]
+    exposures = (list(TIMING_EXPOSURES) if args.exposure_compare
+                 else [args.exposure])
 
     def run_weights(weights, label):
         engine = MultiAssetBacktester(
@@ -1517,38 +1525,66 @@ def cmd_factor_timing(args):
     base_res = run_weights(base_weights, "timing:none")
     base_s = base_res.summary
 
-    rows = [("always", 1.0, 0, ic_res.mean_ic, float("nan"),
+    rows = [("always", 1.0, 0, 1.0, 0.0, ic_res.mean_ic, float("nan"),
              ic_res.positive_ratio, float("nan"), float("nan"), base_s)]
 
     # 对照: 恒定 50% 敞口。它不是择时, 只是把仓位砍半。
     # 如果某个择时方法的收益和它差不多, 那这个方法就没有提供方向信息。
-    if args.compare:
+    if args.compare or args.exposure_compare:
         half_exp = pd.Series(0.5, index=base_weights.index)
         half_res = run_weights(apply_timing(base_weights, half_exp),
                                "timing:half")
-        rows.append(("half", 0.5, 0, float("nan"), float("nan"),
+        rows.append(("half", 0.5, 0, 0.5, 0.0, float("nan"), float("nan"),
                      float("nan"), float("nan"), float("nan"),
                      half_res.summary))
 
     for method in methods:
-        exposure = timing_signal(
+        score_series = timing_score(
             ic_res.ic_series, method=method,
             fast=args.fast, slow=args.slow,
-            threshold=args.threshold,
             lag=horizon + 1,          # IC_t 要 t+h 才可得
         )
-        st = timing_stats(ic_res.ic_series, exposure,
-                          method=method, fast=args.fast,
-                          slow=args.slow, threshold=args.threshold)
-        timed_res = run_weights(apply_timing(base_weights, exposure),
-                                f"timing:{method}")
-        in_bp, out_bp = exposure_return_split(base_res, exposure)
-        rows.append((method, st.in_market_pct, st.switches,
-                     st.ic_in, st.ic_out, st.hit_rate,
-                     in_bp, out_bp, timed_res.summary))
-        print("\n" + format_timing_report(st))
+        for mode in exposures:
+            exposure = timing_signal(
+                ic_res.ic_series, method=method,
+                fast=args.fast, slow=args.slow,
+                threshold=args.threshold,
+                lag=horizon + 1,
+                exposure=mode,
+                scale=args.exposure_scale,
+                window=args.exposure_window,
+            )
+            st = timing_stats(ic_res.ic_series, exposure,
+                              method=method, fast=args.fast,
+                              slow=args.slow, threshold=args.threshold)
+            label = (method if len(exposures) == 1 and
+                     mode == args.exposure else f"{method}/{mode}")
+            timed_res = run_weights(apply_timing(base_weights, exposure),
+                                    f"timing:{label}")
+            in_bp, out_bp = exposure_return_split(base_res, exposure)
+            rows.append((label, st.in_market_pct, st.switches,
+                         st.avg_exposure, st.exposure_turnover,
+                         st.ic_in, st.ic_out, st.hit_rate,
+                         in_bp, out_bp, timed_res.summary))
+            print("\n" + format_timing_report(st))
 
-    if args.compare:
+            # 公平对照: 同样的平均仓位, 但整段不变。
+            # 跑不过它 → 信号只是改变了平均仓位, 没有方向信息。
+            const_exp = matched_constant(exposure, score_series)
+            const_res = run_weights(
+                apply_timing(base_weights, const_exp),
+                f"timing:const:{label}")
+            rows.append((f"{label} =const", st.in_market_pct, 0,
+                         st.avg_exposure, 0.0, float("nan"),
+                         float("nan"), float("nan"),
+                         float("nan"), float("nan"),
+                         const_res.summary))
+
+    if args.exposure_compare:
+        print(f"\n[对比] 同一方法 {args.method}，不同敞口模式 (调仓 "
+              f"{args.rebalance} 日, 持有 {args.top} 只, 前视期 {horizon} 日)")
+        print("  连续模式下面的 =const 行是同样平均仓位的恒定敞口对照")
+    elif args.compare:
         methods_label = " / ".join(methods)
         print(f"\n[对比] 同一批选股，不同择时方法 (调仓 {args.rebalance} 日, "
               f"持有 {args.top} 只, 前视期 {horizon} 日)")
@@ -1556,20 +1592,23 @@ def cmd_factor_timing(args):
     else:
         print(f"\n[结果] 方法 {args.method} 与永远满仓对照")
 
-    header = (f"  {'方法':<8} {'持仓%':>6} {'切换':>4} {'IC持仓':>8} "
-              f"{'IC空仓':>8} {'命中':>6} {'持仓bp':>7} {'空仓bp':>7} "
-              f"{'总收益%':>8} {'年化%':>7} {'回撤%':>7} {'Sharpe':>7} "
-              f"{'换手x':>7} {'交易':>5}")
+    header = (f"  {'方法':<14} {'持仓%':>6} {'均敞口':>6} {'变化':>6} "
+              f"{'切换':>4} {'IC持仓':>8} {'IC空仓':>8} {'命中':>6} "
+              f"{'持仓bp':>7} {'空仓bp':>7} {'总收益%':>8} {'年化%':>7} "
+              f"{'回撤%':>7} {'Sharpe':>7} {'换手x':>7} {'交易':>5}")
     print(header)
     print("  " + "-" * (len(header) - 2))
-    for (method, in_mkt, switches, ic_in, ic_out, hit,
+    for (method, in_mkt, switches, avg_exp, exp_turn, ic_in, ic_out, hit,
          in_bp, out_bp, s) in rows:
+        avg_s = "  -- " if pd.isna(avg_exp) else f"{avg_exp:.0%}"
+        turn_s = "  -- " if pd.isna(exp_turn) else f"{exp_turn:.1f}"
         ic_in_s = "  --  " if pd.isna(ic_in) else f"{ic_in:+.4f}"
         ic_out_s = "  --  " if pd.isna(ic_out) else f"{ic_out:+.4f}"
         hit_s = "  --  " if pd.isna(hit) else f"{hit:.0%}"
         in_bp_s = "  --  " if pd.isna(in_bp) else f"{in_bp:+.1f}"
         out_bp_s = "  --  " if pd.isna(out_bp) else f"{out_bp:+.1f}"
-        print(f"  {method:<8} {in_mkt:>6.0%} {switches:>4} {ic_in_s:>8} "
+        print(f"  {method:<14} {in_mkt:>6.0%} {avg_s:>6} {turn_s:>6} "
+              f"{switches:>4} {ic_in_s:>8} "
               f"{ic_out_s:>8} {hit_s:>6} {in_bp_s:>7} {out_bp_s:>7} "
               f"{s['total_return_pct']:>8.2f} {s['annual_return_pct']:>7.2f} "
               f"{s['max_drawdown_pct']:>7.2f} {s['sharpe_ratio']:>7.2f} "
@@ -2130,6 +2169,17 @@ def build_parser():
                       help="按 --factors 顺序逐日正交化后再合成")
     p_fm.add_argument("--compare", action="store_true",
                       help="同时跑 sign/icir/trend/raw 四种方法对照")
+    p_fm.add_argument("--exposure", choices=list(TIMING_EXPOSURES),
+                      default="binary",
+                      help="敞口模式（默认 binary: 满仓/空仓；"
+                           "linear/tanh/rank 为连续敞口）")
+    p_fm.add_argument("--exposure-window", type=int, default=60,
+                      help="标准化/分位的滚动窗口（默认 60）")
+    p_fm.add_argument("--exposure-scale", type=float, default=None,
+                      help="固定标准化尺度（默认用分数自身的滚动标准差）")
+    p_fm.add_argument("--exposure-compare", action="store_true",
+                      help="在同一方法下对比 binary/linear/tanh/rank，"
+                           "每种连续模式附均值匹配对照")
     p_fm.add_argument("--capital", type=float, default=100000,
                       help="初始资金（默认 100000）")
     p_fm.add_argument("--no-limit", action="store_true",
