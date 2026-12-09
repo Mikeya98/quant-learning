@@ -212,6 +212,35 @@ def test_factor_timing_flags():
     check(args3.exposure_compare, "敞口模式对照开关解析")
 
 
+def test_equity_timing_flags():
+    print("\n== equity-timing 参数 ==")
+    parser = cli.build_parser()
+
+    args = parser.parse_args([
+        "equity-timing", "--symbols", "000001,600036",
+        "--top", "5", "--rebalance", "10",
+        "--ma-window", "30", "--vol-window", "40",
+        "--target-vol", "0.20", "--dd-threshold", "0.15",
+        "--dd-cut", "0.25",
+    ])
+    check(args.command == "equity-timing", "命令识别")
+    check(args.ma_window == 30 and args.vol_window == 40,
+          "均线/波动窗口传进参数表")
+    check(abs(args.target_vol - 0.20) < 1e-12, "目标波动传进参数表")
+    check(abs(args.dd_threshold - 0.15) < 1e-12 and
+          abs(args.dd_cut - 0.25) < 1e-12,
+          "回撤阈值与减仓比例传进参数表")
+
+    args2 = parser.parse_args(["equity-timing", "--symbols", "000001,600036"])
+    check(args2.ma_window == 20 and args2.vol_window == 20,
+          "默认窗口 20")
+    check(abs(args2.target_vol - 0.15) < 1e-12 and
+          abs(args2.dd_threshold - 0.10) < 1e-12,
+          "默认目标波动 15%、回撤阈值 10%")
+    check(args2.exec_mode == "next_open" and args2.rebalance == 5,
+          "默认次日开盘、5 日调仓")
+
+
 def test_factor_sensitivity_flags():
     print("\n== factor-sensitivity 参数 ==")
     parser = cli.build_parser()
@@ -328,6 +357,7 @@ def main():
     test_portfolio_cli_wiring()
     test_factor_portfolio_flags()
     test_factor_timing_flags()
+    test_equity_timing_flags()
     test_factor_tune_flags()
     test_factor_sensitivity_flags()
     test_factor_inference_flags()

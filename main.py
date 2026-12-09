@@ -65,6 +65,15 @@ from src.analysis.factor_timing import (
     timing_signal,
     timing_stats,
 )
+from src.analysis.equity_timing import (
+    daily_returns,
+    drawdown_exposure,
+    exposure_stats,
+    format_exposure_report,
+    ma_exposure,
+    matched_exposure,
+    vol_target_exposure,
+)
 from src.analysis.backtest_assumptions import (
     format_ladder_report,
     plot_ladder,
@@ -1619,6 +1628,158 @@ def cmd_factor_timing(args):
     return base_res
 
 
+def cmd_equity_timing(args):
+    """净值择时：用策略自己的净值曲线决定仓位 (Phase 32)
+
+    先跑一个永远满仓的因子选股组合，拿到日净值曲线；再分别用
+    均线、波动率目标、回撤控制三种流行说法生成敞口，乘回原来的
+    选股权重上重跑回测。每种信号都附一行"同样平均仓位的恒定
+    敞口"作为对照。
+    """
+    symbols = resolve_symbols(args.symbols, getattr(args, "universe", None))
+    if len(symbols) < 2:
+        print("净值择时至少需要 2 只股票（用 --symbols 或 --universe 指定）")
+        return
+
+    start = pd.to_datetime(args.start)
+    end = pd.to_datetime(args.end)
+
+    data = {}
+    missing = 0
+    for symbol in symbols:
+        try:
+            df = load_csv(symbol, processed=True)
+        except FileNotFoundError:
+            missing += 1
+            continue
+        df = df[(df["date"] >= start) & (df["date"] <= end)].reset_index(drop=True)
+        if len(df) < 60:
+            print(f"[WARN] {symbol} 在区间内只有 {len(df)} 条数据，跳过")
+            continue
+        data[symbol] = df
+
+    if missing:
+        print(f"[WARN] {missing} 只标的没有本地数据，已跳过")
+    if getattr(args, "universe", None):
+        data = filter_full_range(data, start, end)
+    if len(data) < 2:
+        print("可用标的不够，无法回测")
+        return
+
+    close = pd.DataFrame({
+        s: df.set_index(pd.to_datetime(df["date"]))["close"]
+        for s, df in data.items()
+    }).sort_index()
+    volume = pd.DataFrame({
+        s: df.set_index(pd.to_datetime(df["date"]))["volume"]
+        for s, df in data.items()
+    }).sort_index()
+    turnover = None
+    if all("turnover" in df.columns for df in data.values()):
+        turnover = pd.DataFrame({
+            s: df.set_index(pd.to_datetime(df["date"]))["turnover"]
+            for s, df in data.items()
+        }).sort_index()
+
+    names = [f.strip() for f in args.factors.split(",") if f.strip()] \
+        if args.factors else list(DEFAULT_FACTORS)
+
+    try:
+        score = composite_score(close, volume, turnover,
+                                factors=names, winsorize=args.winsorize,
+                                orthogonalize=args.orthogonalize)
+    except ValueError as e:
+        print(e)
+        return
+
+    selected = select_top(score, top_n=args.top,
+                          rebalance_days=args.rebalance,
+                          min_score=args.min_score)
+    base_weights = selection_weights(selected)
+    signals = signals_from_selection(selected, data)
+
+    def run_weights(weights, label):
+        engine = MultiAssetBacktester(
+            initial_capital=args.capital,
+            rebalance_days=args.rebalance,
+            limit_check=not args.no_limit,
+            max_participation=args.max_participation,
+            align=args.align,
+            exec_mode=args.exec_mode,
+            slippage_model=args.slip_model,
+            impact_coeff=args.impact_coeff,
+            max_impact=args.max_impact,
+        )
+        return engine.run(data, signals, alloc="custom",
+                          custom_weights=weights, strategy_name=label)
+
+    print(f"\n净值择时: {close.shape[1]} 只标的, "
+          f"{close.index[0].date()} ~ {close.index[-1].date()}")
+    print(f"因子: {', '.join(names)}  调仓 {args.rebalance} 日, "
+          f"持有 {args.top} 只")
+
+    base_res = run_weights(base_weights, "equity-timing:always")
+    base_s = base_res.summary
+
+    eq = base_res.equity_df.copy()
+    eq["date"] = pd.to_datetime(eq["date"])
+    equity = eq.set_index("date")["equity"].astype(float)
+    rets = daily_returns(equity)
+
+    ma_w = args.ma_window
+    vol_w = args.vol_window
+    target = args.target_vol
+    dd_thr = args.dd_threshold
+
+    candidates = [
+        (f"ma{ma_w}", ma_exposure(equity, ma_w)),
+        (f"ma{ma_w}/half", ma_exposure(equity, ma_w, below=0.5)),
+        (f"ma{ma_w * 3}", ma_exposure(equity, ma_w * 3)),
+        (f"vol{vol_w}@{target:.0%}",
+         vol_target_exposure(rets, vol_w, target)),
+        (f"vol{vol_w * 3}@{target:.0%}",
+         vol_target_exposure(rets, vol_w * 3, target)),
+        (f"dd{dd_thr:.0%}/cut{args.dd_cut:.0%}",
+         drawdown_exposure(equity, dd_thr, args.dd_cut)),
+    ]
+
+    rows = [("always", None, base_s)]
+    for name, exp in candidates:
+        st = exposure_stats(exp, name)
+        print("\n" + format_exposure_report(st))
+        res = run_weights(apply_timing(base_weights, exp), f"equity:{name}")
+        rows.append((name, st, res.summary))
+
+        const = matched_exposure(exp)
+        cst = exposure_stats(const, name + " =const")
+        cres = run_weights(apply_timing(base_weights, const),
+                           f"equity:const:{name}")
+        rows.append((name + " =const", cst, cres.summary))
+
+    print(f"\n[对比] 用策略自身净值做择时 (调仓 {args.rebalance} 日, "
+          f"持有 {args.top} 只, 信号全部 shift(1))")
+    print("  带 =const 的行是同样平均仓位的恒定敞口，跑不过它就说明"
+          "信号没有方向信息")
+
+    header = (f"  {'信号':<16} {'均敞口':>6} {'切换':>4} {'总收益%':>8} "
+              f"{'年化%':>7} {'回撤%':>7} {'Sharpe':>7} {'换手x':>7} "
+              f"{'交易':>5}")
+    print(header)
+    print("  " + "-" * (len(header) - 2))
+    for name, st, s in rows:
+        avg_s = "  -- " if st is None else f"{st.avg_exposure:.0%}"
+        sw_s = "  --" if st is None else f"{st.switches:>4}"
+        print(f"  {name:<16} {avg_s:>6} {sw_s:>4} "
+              f"{s['total_return_pct']:>8.2f} "
+              f"{s['annual_return_pct']:>7.2f} "
+              f"{s['max_drawdown_pct']:>7.2f} "
+              f"{s['sharpe_ratio']:>7.2f} "
+              f"{s['turnover_x']:>7.1f} {s['n_trades']:>5}")
+
+    print(f"\n  基准 (等权买入持有): {base_s['benchmark_return_pct']:+.2f}%")
+    return base_res
+
+
 def cmd_factor_optimize(args):
     """组合权重优化 → 组合回测 (Phase 27)"""
     symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
@@ -2200,6 +2361,57 @@ def build_parser():
     p_fm.add_argument("--start", default="20190101", help="起始日期 YYYYMMDD")
     p_fm.add_argument("--end", default="20241231", help="结束日期 YYYYMMDD")
 
+    # equity-timing 命令 (Phase 32): 用策略自身净值做择时
+    p_et = subparsers.add_parser(
+        "equity-timing",
+        help="净值择时：均线 / 波动率目标 / 回撤控制",
+    )
+    p_et.add_argument("--symbols",
+                      help="股票代码列表，逗号分隔（与 --universe 二选一）")
+    p_et.add_argument("--universe",
+                      help="股票池 CSV（含 symbol 列），与 --symbols 二选一")
+    p_et.add_argument("--factors", default="",
+                      help="因子，逗号分隔（默认动量+反转+低波）")
+    p_et.add_argument("--top", type=int, default=3,
+                      help="每期持有几只（默认 3）")
+    p_et.add_argument("--rebalance", type=int, default=5,
+                      help="调仓周期，交易日（默认 5）")
+    p_et.add_argument("--min-score", type=float, default=None,
+                      help="合成分数下限（默认不设）")
+    p_et.add_argument("--winsorize", action="store_true",
+                      help="每日分位缩尾（1%%/99%%）")
+    p_et.add_argument("--orthogonalize", action="store_true",
+                      help="按 --factors 顺序逐日正交化后再合成")
+    p_et.add_argument("--ma-window", type=int, default=20,
+                      help="净值均线窗口（默认 20）")
+    p_et.add_argument("--vol-window", type=int, default=20,
+                      help="已实现波动窗口（默认 20）")
+    p_et.add_argument("--target-vol", type=float, default=0.15,
+                      help="波动率目标，年化（默认 0.15）")
+    p_et.add_argument("--dd-threshold", type=float, default=0.10,
+                      help="回撤减仓阈值（默认 0.10）")
+    p_et.add_argument("--dd-cut", type=float, default=0.5,
+                      help="回撤期敞口（默认 0.5 = 减半）")
+    p_et.add_argument("--capital", type=float, default=100000,
+                      help="初始资金（默认 100000）")
+    p_et.add_argument("--no-limit", action="store_true",
+                      help="关闭涨跌停拦截")
+    p_et.add_argument("--max-participation", type=float, default=0.10,
+                      help="单日成交额占比上限（默认 0.10）")
+    p_et.add_argument("--slip-model", choices=["fixed", "sqrt"],
+                      default="fixed", help="滑点模型")
+    p_et.add_argument("--impact-coeff", type=float, default=0.01,
+                      help="平方根冲击系数")
+    p_et.add_argument("--max-impact", type=float, default=0.05,
+                      help="冲击率上限")
+    p_et.add_argument("--exec", dest="exec_mode",
+                      choices=["close", "next_open"], default="next_open",
+                      help="成交价（默认次日开盘）")
+    p_et.add_argument("--align", choices=["union", "intersection"],
+                      default="union", help="多标的数据对齐方式")
+    p_et.add_argument("--start", default="20190101", help="起始日期 YYYYMMDD")
+    p_et.add_argument("--end", default="20241231", help="结束日期 YYYYMMDD")
+
     # factor-tune 命令 (v0.20): IC 窗口 walk-forward 调参
     p_ft = subparsers.add_parser("factor-tune",
                                  help="IC 窗口的 walk-forward 样本外调参")
@@ -2440,6 +2652,8 @@ def main():
         cmd_assumptions(args)
     elif args.command == "factor-timing":
         cmd_factor_timing(args)
+    elif args.command == "equity-timing":
+        cmd_equity_timing(args)
     elif args.command == "factor-optimize":
         cmd_factor_optimize(args)
     elif args.command == "universe":
